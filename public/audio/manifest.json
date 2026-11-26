@@ -1,0 +1,45 @@
+{
+  "generatedAt": "2026-11-22T21:06:00.000Z",
+  "tracks": [
+    {
+      "role": "ambience",
+      "url": "/audio/station-ambience.ogg",
+      "title": "1803081199madriddemoccoolegazpi.ogg",
+      "source": "archive.org",
+      "attribution": "El Matadero, metro legazpi - subway station ambience",
+      "bytes": 2089064
+    },
+    {
+      "role": "railClack",
+      "url": "/audio/rail-clack.ogg",
+      "title": "Стук колёс поезда.ogg (Knocking wheels of train)",
+      "source": "commons.wikimedia.org",
+      "attribution": "Wikimedia Commons - Knocking wheels of train (recorded in wagon)",
+      "bytes": 3906633
+    },
+    {
+      "role": "railRoll",
+      "url": "/audio/rail-roll.ogg",
+      "title": "TTC Subway Line 2 Ambience - Dufferin to Ossington.ogg",
+      "source": "commons.wikimedia.org",
+      "attribution": "Wikimedia Commons / Freesound - Subway train ride Dufferin to Ossington",
+      "bytes": 936507
+    },
+    {
+      "role": "trainPass",
+      "url": "/audio/train-pass.ogg",
+      "title": "soundmap2019082745.ogg",
+      "source": "archive.org",
+      "attribution": "Railway station exit passage",
+      "bytes": 2567934
+    },
+    {
+      "role": "brakeAir",
+      "url": "/audio/door-brake.ogg",
+      "title": "London Underground 1995 Stock train doors closing.ogg",
+      "source": "commons.wikimedia.org",
+      "attribution": "Wikimedia Commons - Sound of doors closing on an underground train",
+      "bytes": 153582
+    }
+  ]
+}
