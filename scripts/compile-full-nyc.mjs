@@ -305,6 +305,130 @@ export async function appendFullNycSubwayLines(ctx) {
   };
   const stRow = (gtfsId) => byGtfsId.get(gtfsId);
 
+  // Load real-world USGS 3DEP 1m Bare-Earth LiDAR + OSM layer dataset (`data/raw/station-elevations.json`)
+  const eleMap = new Map();
+  try {
+    const elePath = path.join(gtfsDir, '..', 'station-elevations.json');
+    const eleJson = JSON.parse(await fs.readFile(elePath, 'utf8'));
+    for (const row of eleJson.stations || []) {
+      eleMap.set(row.gtfsId, row);
+    }
+  } catch {
+    // Optional: falls back gracefully if file hasn't been fetched yet
+  }
+
+  /**
+   * Builds a smooth, grade-clamped (<= maxGrade) 3D elevation profile directly from
+   * real-world USGS 3DEP 1m Bare-Earth LiDAR ground elevation + MTA Structure + OSM layers,
+   * while honoring exact `pins` at trunk junctions so all switches join seamlessly.
+   */
+  const makeUsgsYProfile = (
+    stopIds,
+    {
+      pins = {},
+      maxGrade = 0.026,
+      elOffsetM = 8.0,
+      openCutOffsetM = -3.5,
+      atGradeOffsetM = 1.5,
+      subwayDepthM = 10.0,
+      yShiftM = 0,
+      minY = -40,
+      maxY = 70,
+    } = {}
+  ) => {
+    // 1. Compute raw real-world target Y per station
+    const rawTargets = stopIds.map((id) => {
+      if (pins[id] !== undefined) return pins[id];
+      const rec = eleMap.get(id);
+      const ground = rec?.groundEleUsgs3DepM;
+      if (!Number.isFinite(ground)) return null;
+      const st = rec?.mtaStructure ?? stRow(id)?.['Structure'] ?? 'Subway';
+      let y;
+      if (st === 'Elevated' || st === 'Viaduct') {
+        y = ground + elOffsetM;
+      } else if (st === 'Open Cut') {
+        y = ground + openCutOffsetM;
+      } else if (st === 'At Grade' || st === 'Embankment') {
+        y = ground + atGradeOffsetM;
+      } else {
+        const layers = rec?.osmLayers ?? [];
+        const minLayer = layers.length > 0 ? Math.min(...layers) : -2;
+        const depth =
+          minLayer <= -4 ? 16.0 : minLayer === -3 ? 13.0 : minLayer === -2 ? subwayDepthM : 8.0;
+        y = ground - depth;
+      }
+      return Math.max(minY, Math.min(maxY, Number((y + yShiftM).toFixed(2))));
+    });
+
+    // Fill any missing USGS points by linear interpolation between neighbors
+    for (let i = 0; i < rawTargets.length; i++) {
+      if (rawTargets[i] !== null) continue;
+      let prev = null;
+      for (let j = i - 1; j >= 0; j--) if (rawTargets[j] !== null) { prev = rawTargets[j]; break; }
+      let next = null;
+      for (let j = i + 1; j < rawTargets.length; j++) if (rawTargets[j] !== null) { next = rawTargets[j]; break; }
+      rawTargets[i] = prev !== null && next !== null ? (prev + next) * 0.5 : (prev ?? next ?? 10.0);
+    }
+
+    let cachedProfile = null;
+    const ensureProfile = (sm) => {
+      if (cachedProfile) return cachedProfile;
+      const ss = stopIds.map((id) => sm.get(id));
+      const ys = [...rawTargets];
+      const pinnedFlags = stopIds.map((id) => pins[id] !== undefined);
+
+      // Bidirectional grade-limit relaxation so no inter-station ramp ever exceeds `maxGrade`
+      for (let iter = 0; iter < 6; iter++) {
+        for (let i = 0; i < ys.length - 1; i++) {
+          const span = Math.max(60, Math.abs(ss[i + 1] - ss[i]) - 210);
+          const maxDy = span * maxGrade;
+          const dy = ys[i + 1] - ys[i];
+          if (Math.abs(dy) > maxDy) {
+            const sign = Math.sign(dy);
+            if (pinnedFlags[i] && !pinnedFlags[i + 1]) {
+              ys[i + 1] = ys[i] + sign * maxDy;
+            } else if (!pinnedFlags[i] && pinnedFlags[i + 1]) {
+              ys[i] = ys[i + 1] - sign * maxDy;
+            } else if (!pinnedFlags[i] && !pinnedFlags[i + 1]) {
+              const mid = (ys[i] + ys[i + 1]) * 0.5;
+              ys[i] = mid - sign * maxDy * 0.5;
+              ys[i + 1] = mid + sign * maxDy * 0.5;
+            }
+          }
+        }
+        for (let i = ys.length - 2; i >= 0; i--) {
+          const span = Math.max(60, Math.abs(ss[i + 1] - ss[i]) - 210);
+          const maxDy = span * maxGrade;
+          const dy = ys[i + 1] - ys[i];
+          if (Math.abs(dy) > maxDy) {
+            const sign = Math.sign(dy);
+            if (pinnedFlags[i + 1] && !pinnedFlags[i]) {
+              ys[i] = ys[i + 1] - sign * maxDy;
+            } else if (!pinnedFlags[i + 1] && pinnedFlags[i]) {
+              ys[i + 1] = ys[i] + sign * maxDy;
+            }
+          }
+        }
+      }
+      cachedProfile = { ss, ys };
+      return cachedProfile;
+    };
+
+    return (s, _totalS, sm) => {
+      const { ss, ys } = ensureProfile(sm);
+      if (s <= ss[0] + 105) return ys[0];
+      if (s >= ss[ss.length - 1] - 105) return ys[ys.length - 1];
+      for (let i = 0; i < ss.length - 1; i++) {
+        if (s <= ss[i + 1] + 105) {
+          if (s <= ss[i] + 105) return ys[i];
+          if (s >= ss[i + 1] - 105) return ys[i + 1];
+          return rampScalar(s, ss[i] + 105, ss[i + 1] - 105, ys[i], ys[i + 1]);
+        }
+      }
+      return ys[ys.length - 1];
+    };
+  };
+
   const registerEdge = (edge) => {
     const full = {
       ...edge,
@@ -430,20 +554,26 @@ export async function appendFullNycSubwayLines(ctx) {
     platLen = 183.5,
     autoSplit = true,
     portalFracs = {},
+    shiftXZ = null,
   }) => {
     const coords = stopIds.map((id) => {
       const structType = stationEdgeStructure(id);
+      const rawXz = stXZ(id);
+      const xz = shiftXZ ? { x: rawXz.x + shiftXZ.x, z: rawXz.z + shiftXZ.z } : rawXz;
       return {
         id,
-        xz: stXZ(id),
+        xz,
         name: stName(id),
         structType,
         isOpen: structType !== 'cut_and_cover',
       };
     });
     const rawShape = gtfsShapes.get(shapeId);
+    const shiftedShape = shiftXZ
+      ? rawShape.map((p) => ({ x: p.x + shiftXZ.x, z: p.z + shiftXZ.z }))
+      : rawShape;
     const sliced = sliceShapeBetweenStops(
-      rawShape,
+      shiftedShape,
       coords[0].xz,
       coords[coords.length - 1].xz,
       coords.map((c) => c.xz)
@@ -881,11 +1011,33 @@ export async function appendFullNycSubwayLines(ctx) {
     steps = 44,
     scaleFactor = 0.45,
     archBoostM = 0,
+    yRampSb = null,
+    yRampNb = null,
   }) => {
-    const applyArch = (pts) => {
-      if (!archBoostM) return pts;
-      const n = pts.length - 1;
-      const arched = pts.map((p, i) => {
+    const applyProfile = (pts, yRamp) => {
+      let cur = pts;
+      if (yRamp) {
+        const [f0, f1] = yRamp;
+        const y0 = cur[0].y;
+        const y1 = cur[cur.length - 1].y;
+        const total = Math.max(1e-3, cur[cur.length - 1].s);
+        cur = recomputeS(
+          cur.map((p) => {
+            const f = p.s / total;
+            let y;
+            if (f <= f0) y = y0;
+            else if (f >= f1) y = y1;
+            else {
+              const u = (f - f0) / Math.max(1e-4, f1 - f0);
+              y = y0 + (y1 - y0) * (u * u * (3 - 2 * u));
+            }
+            return { ...p, y: Number(y.toFixed(3)) };
+          })
+        );
+      }
+      if (!archBoostM) return cur;
+      const n = cur.length - 1;
+      const arched = cur.map((p, i) => {
         const t = i / Math.max(1, n);
         const bump = archBoostM * Math.sin(Math.PI * t) ** 2;
         return { ...p, y: Number((p.y + bump).toFixed(3)) };
@@ -898,8 +1050,9 @@ export async function appendFullNycSubwayLines(ctx) {
     const t0Sb = vNorm(vSub(p0Sb, eFromSb.points[eFromSb.points.length - 2]));
     const p1Sb = eToSb.points[0];
     const t1Sb = vNorm(vSub(eToSb.points[1], p1Sb));
-    const sbPts = applyArch(
-      buildHermiteConnector3D(p0Sb, t0Sb, p1Sb, t1Sb, steps, scaleFactor, recomputeS)
+    const sbPts = applyProfile(
+      buildHermiteConnector3D(p0Sb, t0Sb, p1Sb, t1Sb, steps, scaleFactor, recomputeS),
+      yRampSb
     );
 
     registerEdge({
@@ -921,8 +1074,9 @@ export async function appendFullNycSubwayLines(ctx) {
     const t0Nb = vNorm(vSub(p0Nb, eFromNb.points[eFromNb.points.length - 2]));
     const p1Nb = eToNb.points[0];
     const t1Nb = vNorm(vSub(eToNb.points[1], p1Nb));
-    const nbPts = applyArch(
-      buildHermiteConnector3D(p0Nb, t0Nb, p1Nb, t1Nb, steps, scaleFactor, recomputeS)
+    const nbPts = applyProfile(
+      buildHermiteConnector3D(p0Nb, t0Nb, p1Nb, t1Nb, steps, scaleFactor, recomputeS),
+      yRampNb
     );
 
     registerEdge({
@@ -954,7 +1108,11 @@ export async function appendFullNycSubwayLines(ctx) {
     stopIds: jeromeStops,
     tailStartM: 280,
     tailEndM: 180,
-    yProfileFn: (s, _totalS, sm) => rampScalar(s, sm.get('414') + 110, sm.get('415') - 110, 12.5, -4.0),
+    // Real-world USGS 3DEP Bronx hill: Woodlawn (+59m) -> 161 St-Yankee Stadium (+17m) -> 149/138 St subway (-4.0m)
+    yProfileFn: makeUsgsYProfile(jeromeStops, {
+      pins: { '415': -4.0, '416': -4.0 },
+      elOffsetM: 8.0,
+    }),
     structure: 'portal',
     maxSpeedMph: 45,
     division: 'A',
@@ -1050,7 +1208,11 @@ export async function appendFullNycSubwayLines(ctx) {
     stopIds: pelhamStops,
     tailStartM: 280,
     tailEndM: 180,
-    yProfileFn: (s, _totalS, sm) => rampScalar(s, sm.get('612') + 100, sm.get('613') - 100, 12.5, 3.5),
+    // Real-world USGS 3DEP East Bronx terrain from Pelham Bay Park through Parkchester into Hunts Point subway (+3.5m)
+    yProfileFn: makeUsgsYProfile(pelhamStops, {
+      pins: { '613': 3.5, '614': 3.5, '615': 3.5, '616': 3.5, '617': 3.5, '618': 3.5, '619': 3.5 },
+      elOffsetM: 8.0,
+    }),
     structure: 'portal',
     maxSpeedMph: 45,
     division: 'A',
@@ -1211,7 +1373,12 @@ export async function appendFullNycSubwayLines(ctx) {
     stopIds: brightonExtStops,
     tailStartM: 160,
     tailEndM: 280,
-    yProfileFn: (s, _totalS, sm) => rampScalar(s, sm.get('D25') + 120, sm.get('D26') - 120, 4.0, 12.5),
+    // Real-world USGS 3DEP Brooklyn terrain from Prospect Park open cut down to Coney Island (+12.5m)
+    yProfileFn: makeUsgsYProfile(brightonExtStops, {
+      pins: { D25: 4.0, D43: 12.5 },
+      elOffsetM: 8.5,
+      openCutOffsetM: -3.5,
+    }),
     structure: 'portal',
     maxSpeedMph: 46,
     division: 'B',
@@ -1327,8 +1494,11 @@ export async function appendFullNycSubwayLines(ctx) {
     stopIds: westEndOpenStops,
     tailStartM: 140,
     tailEndM: 280,
-    // 9 Ave (B12) sits in an authentic open cut (+4.0m) before climbing onto the Fort Hamilton Pkwy (B13..D43) elevated (+18.0m)
-    yProfileFn: (s, _totalS, sm) => rampScalar(s, sm.get('B12') + 105, sm.get('B13') - 105, 4.0, 18.0),
+    // Real-world USGS 3DEP Brooklyn West End profile: 9 Ave open cut (+4.0m) -> Bensonhurst elevated hills -> Coney Island (+18.0m)
+    yProfileFn: makeUsgsYProfile(westEndOpenStops, {
+      pins: { B12: 4.0, D43: 18.0 },
+      elOffsetM: 8.5,
+    }),
     maxSpeedMph: 45,
     division: 'B',
     lineLabel: 'BMT West End Line',
@@ -1859,6 +2029,8 @@ export async function appendFullNycSubwayLines(ctx) {
   });
 
   // E Train South Terminal: World Trade Center (E01) off IND8AV_MID_LOC
+  // Stays level at y = -24.5m (same depth as Canal St & Chambers St — zero diving through tunnel floors!)
+  // shifted 28m west alongside the west side of Church St so WTC & Chambers St sit cleanly side-by-side without overlapping walls!
   const indEWtcStops = ['E01'];
   const indEWtcC = buildTwoTrackCorridor({
     sbEdgeId: 'INDE_WTC_SB',
@@ -1869,6 +2041,7 @@ export async function appendFullNycSubwayLines(ctx) {
     stopIds: indEWtcStops,
     tailStartM: 120,
     tailEndM: 280,
+    shiftXZ: { x: -28, z: 0 },
     yProfileFn: () => -24.5,
     maxSpeedMph: 35,
     division: 'B',
@@ -2291,6 +2464,7 @@ export async function appendFullNycSubwayLines(ctx) {
     toNbId: indQPlazaC.firstNbId,
     maxSpeedMph: 32,
     structure: 'cut_and_cover',
+    scaleFactor: 0.28,
   });
 
   const bmtrMontStops = ['R28', 'R29'];
@@ -2562,7 +2736,11 @@ export async function appendFullNycSubwayLines(ctx) {
     stopIds: bmtJzEastStops,
     tailStartM: 280,
     tailEndM: 120,
-    yProfileFn: (s, _totalS, sm) => rampScalar(s, sm.get('G06') + 110, sm.get('J12') - 110, -12.0, 12.5),
+    // Real-world USGS 3DEP Queens/Brooklyn Jamaica Line: Jamaica Center subway (-12m) -> 121 St..Kosciuszko elevated hills -> Myrtle Av (+12.5m)
+    yProfileFn: makeUsgsYProfile(bmtJzEastStops, {
+      pins: { G05: -12.0, G06: -12.0, J31: 12.5 },
+      elOffsetM: 8.0,
+    }),
     maxSpeedMph: 44,
     division: 'B',
     lineLabel: 'BMT Jamaica Line',
@@ -2646,7 +2824,7 @@ export async function appendFullNycSubwayLines(ctx) {
     structure: 'cut_and_cover',
   });
 
-  // M Train Chrystie Connection: IND6_SB_LOC -> BMT_ESSEX_NB (heading east to Williamsburg Bridge & Myrtle Ave!)
+  // M Train Chrystie Connection: IND6_SB_LOC -> BMT_ESSEX_NB (stays flat across IND_CHRYSTIE_NB turnout, then descends to Essex St!)
   connectPairWithHermite({
     ilkSbId: 'ILK_IND6LOC_TO_ESSEX_M_SB',
     ilkNbId: 'ILK_ESSEX_TO_IND6LOC_M_NB',
@@ -2657,6 +2835,7 @@ export async function appendFullNycSubwayLines(ctx) {
     toNbId: 'IND6_NB_LOC',
     maxSpeedMph: 28,
     structure: 'cut_and_cover',
+    yRampSb: [0.16, 1.0],
   });
 
   // M Train Myrtle Ave Elevated: Central Av (M10)..Middle Village-Metropolitan Av (M01) at +12.5m
@@ -2863,13 +3042,11 @@ export async function appendFullNycSubwayLines(ctx) {
       name: 'Staten Island Railway (SIR)',
       shapeId: 'SI..S03R',
       stopIds: 'S31,S30,S29,S28,S27,S26,S25,S24,S23,S22,S21,S20,S19,S18,S17,S16,S15,S14,S13,S11,S09'.split(','),
-      // St. George (S31) & Tompkinsville (S30) at-grade/cut (+3.5m) -> Clifton..Grant City elevated (+10.5m) -> Jefferson..Tottenville at-grade/open-cut (+3.5m)
-      yProfileFn: (s, _totalS, sm) => {
-        if (s <= sm.get('S28')) {
-          return rampScalar(s, sm.get('S30') + 110, sm.get('S28') - 110, 3.5, 10.5);
-        }
-        return rampScalar(s, sm.get('S23') + 110, sm.get('S21') - 110, 10.5, 3.5);
-      },
+      // Real-world USGS 3DEP Staten Island rolling hills across all 21 stations (St. George +3m -> mid-island hills -> Tottenville +4m)
+      yProfileFn: makeUsgsYProfile(
+        'S31,S30,S29,S28,S27,S26,S25,S24,S23,S22,S21,S20,S19,S18,S17,S16,S15,S14,S13,S11,S09'.split(','),
+        { elOffsetM: 7.0, openCutOffsetM: -3.0, atGradeOffsetM: 1.5 }
+      ),
       structure: 'elevated',
       maxSpeedMph: 50,
       division: 'B',

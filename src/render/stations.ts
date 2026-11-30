@@ -28,12 +28,15 @@ import {
 
 export interface StationTrainContext {
   activeStationId: string | null;
+  activeStopEdgeId: string | null;
   doorState: DoorState;
   openSide: DoorSide | null;
   doorProgress: number;
   boardingProgress: number;
   boardingRequiredSec: number;
   timeOfDay: TimeOfDay;
+  targetBoardingCount: number;
+  targetAlightingCount: number;
   cars: CarTransform[];
   carLengthM: number;
   carWidthM: number;
@@ -46,6 +49,7 @@ type CommuterRole =
   | 'INSIDE_TRAIN'
   | 'ALIGHTING_STEP_OUT'
   | 'DISPERSING'
+  | 'CLIMBING_STAIRS'
   | 'RETURNING_WAIT';
 
 interface CommuterAgent {
@@ -65,6 +69,8 @@ interface CommuterAgent {
   thresholdPos: THREE.Vector3;
   insidePos: THREE.Vector3;
   targetPos: THREE.Vector3;
+  stairExitPos: THREE.Vector3;
+  hasStairExit: boolean;
   delaySec: number;
   walkPhase: number;
   speedMps: number;
@@ -329,6 +335,12 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
   const zebraTransforms: THREE.Matrix4[] = [];
 
   const commuters: CommuterAgent[] = [];
+  const platformStairs = new Map<string, Array<{ footPos: THREE.Vector3; exitPos: THREE.Vector3 }>>();
+  const recordPlatformStair = (platId: string, footPos: THREE.Vector3, exitPos: THREE.Vector3) => {
+    const arr = platformStairs.get(platId) ?? [];
+    arr.push({ footPos, exitPos });
+    platformStairs.set(platId, arr);
+  };
   const commuterLeftLegTransforms: THREE.Matrix4[] = [];
   const commuterRightLegTransforms: THREE.Matrix4[] = [];
   const commuterTorsoTransforms: THREE.Matrix4[] = [];
@@ -757,6 +769,11 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
             const ceilBotY = roofY - roofH * 0.5;
             const totalRise = Math.max(2.2, ceilBotY - plat.height - 0.05);
             const runLen = 6.4;
+            recordPlatformStair(
+              plat.id,
+              coreMid.clone().addScaledVector(tan, -runLen * 0.5 - 0.5).add(new THREE.Vector3(0, plat.height, 0)),
+              coreMid.clone().addScaledVector(tan, runLen * 0.5 + 0.2).add(new THREE.Vector3(0, plat.height + totalRise, 0))
+            );
             const steps = 12;
             const stepRun = runLen / steps;
             const stepRise = totalRise / steps;
@@ -938,6 +955,11 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
               .clone()
               .addScaledVector(tan, -runLen * 0.5)
               .add(new THREE.Vector3(0, plat.height + 2.7, 0));
+            recordPlatformStair(
+              plat.id,
+              coreMid.clone().addScaledVector(tan, -runLen * 0.5 - 0.4).add(new THREE.Vector3(0, plat.height, 0)),
+              coreMid.clone().addScaledVector(tan, runLen * 0.5).add(new THREE.Vector3(0, plat.height - 2.6, 0))
+            );
             exitSignTransforms.push(makeScaledMatrix(right, up, back, 1.55, 0.38, 1, exitSignPos));
             for (const pSign of [-0.72, 0.72]) {
               stainlessTransforms.push(
@@ -1223,6 +1245,8 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
               thresholdPos: cPos.clone(),
               insidePos: cPos.clone(),
               targetPos: cPos.clone(),
+              stairExitPos: cPos.clone(),
+              hasStairExit: false,
               delaySec: 0,
               walkPhase: (commuters.length * 1.17) % (Math.PI * 2),
               speedMps: 1.28 + ((commuters.length * 7) % 9) * 0.04,
@@ -1262,6 +1286,8 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
           thresholdPos: anchor.clone(),
           insidePos: anchor.clone(),
           targetPos: anchor.clone(),
+          stairExitPos: anchor.clone(),
+          hasStairExit: false,
           delaySec: 0,
           walkPhase: 0,
           speedMps: 1.35 + ((commuters.length * 5) % 8) * 0.04,
@@ -1665,6 +1691,74 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
   if (commuterHeadInst) group.add(commuterHeadInst);
   if (commuterBagInst) group.add(commuterBagInst);
 
+  // Dedicated 240-agent Dynamic Active-Station Crowd Pool (up to 120 boarding + 120 alighting live 3D NPCs
+  // matching the exact rush-hour/midday/late-night passenger counts at the station you're approaching — only 5 draw calls!)
+  const DYN_MAX_BOARD = 120;
+  const DYN_MAX_ALIGHT = 120;
+  const DYN_POOL_SIZE = DYN_MAX_BOARD + DYN_MAX_ALIGHT;
+  const dynCoatPalette = [
+    0x1e293b, 0x334155, 0x0f172a, 0x1d4ed8, 0x7c2d12, 0x3f6212, 0x4c1d95,
+    0x991b1b, 0x0f766e, 0x713f12, 0x374151, 0x6b21a8, 0xb45309, 0x1e3a8a,
+  ];
+  const dynPantPalette = [0x111827, 0x1f2937, 0x1e3a5f, 0x292524, 0x334155];
+  const dynSkinPalette = [0xf1c27d, 0xe0ac69, 0xc68642, 0x8d5524, 0xffdbac];
+  const dynBagPalette = [0x111827, 0x78350f, 0x1e3a8a, 0x3f3f46, 0x991b1b];
+
+  const makeDynInst = (geo: THREE.BufferGeometry, palette: number[]) => {
+    const inst = new THREE.InstancedMesh(
+      geo,
+      new THREE.MeshLambertMaterial({ color: 0xffffff }),
+      DYN_POOL_SIZE
+    );
+    inst.frustumCulled = false;
+    const zMat = new THREE.Matrix4().makeScale(0, 0, 0);
+    const col = new THREE.Color();
+    for (let i = 0; i < DYN_POOL_SIZE; i++) {
+      inst.setMatrixAt(i, zMat);
+      col.setHex(palette[(i * 7 + 3) % palette.length]!);
+      inst.setColorAt(i, col);
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+    group.add(inst);
+    return inst;
+  };
+  const dynLeftLegInst = makeDynInst(new THREE.BoxGeometry(0.13, 0.72, 0.18), dynPantPalette);
+  const dynRightLegInst = makeDynInst(new THREE.BoxGeometry(0.13, 0.72, 0.18), dynPantPalette);
+  const dynTorsoInst = makeDynInst(new THREE.BoxGeometry(0.38, 0.78, 0.24), dynCoatPalette);
+  const dynHeadInst = makeDynInst(new THREE.SphereGeometry(0.155, 6, 4), dynSkinPalette);
+  const dynBagInst = makeDynInst(new THREE.BoxGeometry(0.24, 0.36, 0.14), dynBagPalette);
+
+  const dynAgents: CommuterAgent[] = [];
+  for (let i = 0; i < DYN_POOL_SIZE; i++) {
+    const isAlight = i >= DYN_MAX_BOARD;
+    dynAgents.push({
+      index: i,
+      stationId: '',
+      platformId: '',
+      platformWidth: 4.5,
+      basePos: new THREE.Vector3(),
+      pos: new THREE.Vector3(),
+      platRight: new THREE.Vector3(1, 0, 0),
+      platTan: new THREE.Vector3(0, 0, 1),
+      facingRad: 0,
+      heightScale: 0.9 + ((i * 19) % 21) * 0.009,
+      hasBag: i % 3 !== 0,
+      isAlightPool: isAlight,
+      role: 'INSIDE_TRAIN',
+      thresholdPos: new THREE.Vector3(),
+      insidePos: new THREE.Vector3(),
+      targetPos: new THREE.Vector3(),
+      stairExitPos: new THREE.Vector3(),
+      hasStairExit: false,
+      delaySec: 0,
+      walkPhase: (i * 1.17) % (Math.PI * 2),
+      speedMps: 1.25 + ((i * 11) % 11) * 0.04,
+      phaseOffset: i * 1.37,
+    });
+  }
+  const dynActiveFlags = new Uint8Array(DYN_POOL_SIZE);
+
   const commutersByStation = new Map<string, CommuterAgent[]>();
   const stationDefById = new Map(network.stations.map((st) => [st.id, st]));
   for (const c of commuters) {
@@ -1692,27 +1786,24 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
     platY: number;
   }
 
-  const writeAgentMatrices = (c: CommuterAgent, _elapsedSec: number) => {
-    if (
-      !commuterLeftLegInst ||
-      !commuterRightLegInst ||
-      !commuterTorsoInst ||
-      !commuterHeadInst ||
-      !commuterBagInst
-    ) {
-      return;
-    }
+  const writeAgentToInsts = (
+    c: CommuterAgent,
+    lLeg: THREE.InstancedMesh,
+    rLeg: THREE.InstancedMesh,
+    torso: THREE.InstancedMesh,
+    head: THREE.InstancedMesh,
+    bag: THREE.InstancedMesh
+  ) => {
     if (c.role === 'INSIDE_TRAIN') {
-      commuterLeftLegInst.setMatrixAt(c.index, _zeroMat);
-      commuterRightLegInst.setMatrixAt(c.index, _zeroMat);
-      commuterTorsoInst.setMatrixAt(c.index, _zeroMat);
-      commuterHeadInst.setMatrixAt(c.index, _zeroMat);
-      commuterBagInst.setMatrixAt(c.index, _zeroMat);
+      lLeg.setMatrixAt(c.index, _zeroMat);
+      rLeg.setMatrixAt(c.index, _zeroMat);
+      torso.setMatrixAt(c.index, _zeroMat);
+      head.setMatrixAt(c.index, _zeroMat);
+      bag.setMatrixAt(c.index, _zeroMat);
       return;
     }
 
-    const walking =
-      c.role !== 'WAITING' && c.delaySec <= 0;
+    const walking = c.role !== 'WAITING' && c.delaySec <= 0;
     const hs = c.heightScale;
     const bob = walking ? Math.abs(Math.sin(c.walkPhase * 2)) * 0.032 : 0;
     const swing = walking ? Math.sin(c.walkPhase) * 0.44 : 0;
@@ -1721,12 +1812,9 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
     const halfLeg = 0.36 * hs;
     const hipY = c.pos.y + 0.72 * hs + bob;
 
-    // Left / right hip lateral offset in world space relative to agent heading
     const latX = cosY * 0.088;
     const latZ = -sinY * 0.088;
 
-    // Crucial: use 'YXZ' Euler order so heading yaw (Y) is applied FIRST and leg swing (X) pitches
-    // cleanly forward/back along the walking direction from the hip socket (never sideways!)
     _dummy.rotation.order = 'YXZ';
     _dummy.scale.set(1, hs, 1);
 
@@ -1739,7 +1827,7 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
     );
     _dummy.rotation.set(-swing, c.facingRad, 0);
     _dummy.updateMatrix();
-    commuterLeftLegInst.setMatrixAt(c.index, _dummy.matrix);
+    lLeg.setMatrixAt(c.index, _dummy.matrix);
 
     const rFore = Math.sin(-swing) * halfLeg;
     const rUp = hipY - Math.cos(-swing) * halfLeg;
@@ -1750,18 +1838,18 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
     );
     _dummy.rotation.set(swing, c.facingRad, 0);
     _dummy.updateMatrix();
-    commuterRightLegInst.setMatrixAt(c.index, _dummy.matrix);
+    rLeg.setMatrixAt(c.index, _dummy.matrix);
 
     _dummy.position.set(c.pos.x, c.pos.y + 1.08 * hs + bob, c.pos.z);
     _dummy.rotation.set(0, c.facingRad, 0);
     _dummy.updateMatrix();
-    commuterTorsoInst.setMatrixAt(c.index, _dummy.matrix);
+    torso.setMatrixAt(c.index, _dummy.matrix);
 
     _dummy.scale.set(1, 1, 1);
     _dummy.position.set(c.pos.x, c.pos.y + 1.62 * hs + bob, c.pos.z);
     _dummy.rotation.set(0, c.facingRad, 0);
     _dummy.updateMatrix();
-    commuterHeadInst.setMatrixAt(c.index, _dummy.matrix);
+    head.setMatrixAt(c.index, _dummy.matrix);
 
     if (c.hasBag) {
       _dummy.position.set(
@@ -1771,9 +1859,176 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
       );
       _dummy.rotation.set(0, c.facingRad, 0);
       _dummy.updateMatrix();
-      commuterBagInst.setMatrixAt(c.index, _dummy.matrix);
+      bag.setMatrixAt(c.index, _dummy.matrix);
     } else {
-      commuterBagInst.setMatrixAt(c.index, _zeroMat);
+      bag.setMatrixAt(c.index, _zeroMat);
+    }
+  };
+
+  const writeAgentMatrices = (c: CommuterAgent, _elapsedSec: number) => {
+    if (
+      !commuterLeftLegInst ||
+      !commuterRightLegInst ||
+      !commuterTorsoInst ||
+      !commuterHeadInst ||
+      !commuterBagInst
+    ) {
+      return;
+    }
+    writeAgentToInsts(
+      c,
+      commuterLeftLegInst,
+      commuterRightLegInst,
+      commuterTorsoInst,
+      commuterHeadInst,
+      commuterBagInst
+    );
+  };
+
+  const writeDynMatrices = (c: CommuterAgent) => {
+    writeAgentToInsts(
+      c,
+      dynLeftLegInst,
+      dynRightLegInst,
+      dynTorsoInst,
+      dynHeadInst,
+      dynBagInst
+    );
+  };
+
+  const hideDynCrowd = () => {
+    dynActiveFlags.fill(0);
+    for (const c of dynAgents) {
+      c.role = 'INSIDE_TRAIN';
+      writeDynMatrices(c);
+    }
+  };
+
+  const populateDynStationCrowd = (
+    stationId: string,
+    stopEdgeId: string | null,
+    targetBoard: number,
+    targetAlight: number,
+    cars: CarTransform[]
+  ) => {
+    hideDynCrowd();
+    const st = stationDefById.get(stationId);
+    if (!st || st.platforms.length === 0) return;
+
+    const matchingStop = stopEdgeId
+      ? st.stops.find((sb) => sb.edgeId === stopEdgeId)
+      : undefined;
+
+    // Pick the exact platform serving the player's track using stopBinding.markerPos (100% accurate even 260m away on curves!)
+    let plat = st.platforms[0]!;
+    if (matchingStop) {
+      let bestD = Infinity;
+      for (const pl of st.platforms) {
+        for (const pt of pl.centerPoints) {
+          const d = Math.hypot(
+            pt.x - matchingStop.markerPos.x,
+            (pt.y - matchingStop.markerPos.y) * 4,
+            pt.z - matchingStop.markerPos.z
+          );
+          if (d < bestD) {
+            bestD = d;
+            plat = pl;
+          }
+        }
+      }
+    } else if (cars.length > 0 && st.platforms.length > 1) {
+      const lead = cars[0]!;
+      let bestD = Infinity;
+      for (const pl of st.platforms) {
+        const midPt = pl.centerPoints[Math.floor(pl.centerPoints.length / 2)];
+        if (!midPt) continue;
+        const d = Math.hypot(
+          midPt.x - lead.center.x,
+          (midPt.y - lead.center.y) * 4,
+          midPt.z - lead.center.z
+        );
+        if (d < bestD) {
+          bestD = d;
+          plat = pl;
+        }
+      }
+    }
+
+    const numWait = Math.min(DYN_MAX_BOARD, Math.max(2, Math.round(targetBoard)));
+    const numAlight = Math.min(DYN_MAX_ALIGHT, Math.max(2, Math.round(targetAlight)));
+    const pts = plat.centerPoints;
+    if (pts.length < 2) return;
+
+    const wallSign = plat.wallSide === 'right' ? 1 : -1;
+    const samplePlatAtFrac = (frac: number) => {
+      const clamped = Math.max(0.03, Math.min(0.97, frac));
+      const fIdx = clamped * (pts.length - 1);
+      const i0 = Math.min(pts.length - 2, Math.floor(fIdx));
+      const t = fIdx - i0;
+      const a = pts[i0]!;
+      const b = pts[i0 + 1]!;
+      const px = a.x + (b.x - a.x) * t;
+      const py = a.y + (b.y - a.y) * t + plat.height;
+      const pz = a.z + (b.z - a.z) * t;
+      const tan = new THREE.Vector3(b.x - a.x, 0, b.z - a.z).normalize();
+      const right = new THREE.Vector3().crossVectors(tan, up).normalize();
+      return { pos: new THREE.Vector3(px, py, pz), tan, right };
+    };
+
+    // Spawn exact `numWait` commuters packed along the platform!
+    for (let i = 0; i < numWait; i++) {
+      const c = dynAgents[i]!;
+      const h1 = ((i * 2654435761) >>> 0) % 1000 / 1000;
+      const h2 = (((i + 37) * 1597334677) >>> 0) % 1000 / 1000;
+      const frac = 0.04 + ((i + h1 * 0.65) / numWait) * 0.92;
+      const smp = samplePlatAtFrac(frac);
+      const latMax = Math.max(0.45, plat.width * 0.32);
+      const latOffset =
+        plat.type === 'island'
+          ? (h2 - 0.5) * 2 * latMax
+          : wallSign * (0.08 + (h2 - 0.35) * 0.45) * plat.width;
+
+      c.stationId = stationId;
+      c.platformId = plat.id;
+      c.platformWidth = plat.width;
+      c.basePos.copy(smp.pos).addScaledVector(smp.right, latOffset);
+      c.pos.copy(c.basePos);
+      c.targetPos.copy(c.basePos);
+      c.platRight.copy(smp.right);
+      c.platTan.copy(smp.tan);
+      c.facingRad =
+        plat.type === 'island'
+          ? Math.atan2(-smp.right.x * Math.sign(latOffset || 1), -smp.right.z * Math.sign(latOffset || 1))
+          : Math.atan2(-smp.right.x * wallSign, -smp.right.z * wallSign);
+      c.delaySec = 0;
+      c.walkPhase = (i * 1.17) % (Math.PI * 2);
+      c.role = 'WAITING';
+      dynActiveFlags[i] = 1;
+      writeDynMatrices(c);
+    }
+
+    // Pre-stage exact `numAlight` commuters inside the arriving train!
+    for (let i = 0; i < numAlight; i++) {
+      const idx = DYN_MAX_BOARD + i;
+      const c = dynAgents[idx]!;
+      const frac = 0.06 + (i / Math.max(1, numAlight)) * 0.88;
+      const smp = samplePlatAtFrac(frac);
+      const latOffset =
+        plat.type === 'island'
+          ? (((i % 5) - 2) / 2.5) * Math.max(0.4, plat.width * 0.25)
+          : wallSign * (0.12 + (i % 3) * 0.08) * plat.width;
+      c.stationId = stationId;
+      c.platformId = plat.id;
+      c.platformWidth = plat.width;
+      c.basePos.copy(smp.pos).addScaledVector(smp.right, latOffset);
+      c.pos.copy(c.basePos);
+      c.targetPos.copy(c.basePos);
+      c.platRight.copy(smp.right);
+      c.platTan.copy(smp.tan);
+      c.delaySec = 0;
+      c.role = 'INSIDE_TRAIN';
+      dynActiveFlags[idx] = 1;
+      writeDynMatrices(c);
     }
   };
 
@@ -1825,6 +2080,27 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
     return list.length > 0;
   };
 
+  const stepToward3D = (c: CommuterAgent, dst: THREE.Vector3, dt: number): boolean => {
+    const dx = dst.x - c.pos.x;
+    const dy = dst.y - c.pos.y;
+    const dz = dst.z - c.pos.z;
+    const dist = Math.hypot(dx, dy, dz);
+    if (dist <= 0.14) {
+      c.pos.copy(dst);
+      return true;
+    }
+    const step = Math.min(dist, c.speedMps * 0.85 * dt);
+    c.pos.x += (dx / dist) * step;
+    c.pos.y += (dy / dist) * step;
+    c.pos.z += (dz / dist) * step;
+    const horiz = Math.hypot(dx, dz);
+    if (horiz > 1e-4) {
+      c.facingRad = Math.atan2(dx, dz);
+    }
+    c.walkPhase += step * 5.8;
+    return dist - step <= 0.14;
+  };
+
   const stepToward = (c: CommuterAgent, dst: THREE.Vector3, dt: number): boolean => {
     const dx = dst.x - c.pos.x;
     const dz = dst.z - c.pos.z;
@@ -1858,33 +2134,59 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
     }
 
     let dirty = false;
-    if (needsInitialPose || lastAppliedTod !== ctx.timeOfDay) {
+    let dynDirty = false;
+    const todChanged = lastAppliedTod !== ctx.timeOfDay;
+    if (needsInitialPose || todChanged) {
       needsInitialPose = false;
       lastAppliedTod = ctx.timeOfDay;
       applyTimeOfDayCrowds(ctx.timeOfDay, elapsedSec);
       dirty = commuters.length > 0;
     }
 
-    if (ctx.activeStationId !== prevStationId) {
+    if (ctx.activeStationId !== prevStationId || (todChanged && ctx.activeStationId !== null)) {
       if (prevStationId !== null) {
         dirty = resetStationAgents(prevStationId, elapsedSec) || dirty;
       }
       if (ctx.activeStationId !== null) {
-        dirty = resetStationAgents(ctx.activeStationId, elapsedSec) || dirty;
+        // Hide lightweight static commuters at the active station and spawn the full 1:1 dynamic crowd!
+        const stStatic = commutersByStation.get(ctx.activeStationId);
+        if (stStatic) {
+          for (const c of stStatic) {
+            c.role = 'INSIDE_TRAIN';
+            writeAgentMatrices(c, elapsedSec);
+          }
+          dirty = true;
+        }
+        populateDynStationCrowd(
+          ctx.activeStationId,
+          ctx.activeStopEdgeId,
+          ctx.targetBoardingCount,
+          ctx.targetAlightingCount,
+          ctx.cars
+        );
+        dynDirty = true;
+      } else {
+        hideDynCrowd();
+        dynDirty = true;
       }
       prevStationId = ctx.activeStationId;
       lastDoorsReady = false;
     }
 
-    const activeList =
-      ctx.activeStationId !== null ? commutersByStation.get(ctx.activeStationId) : undefined;
-    if (!activeList || activeList.length === 0) {
+    if (ctx.activeStationId === null) {
       if (dirty) {
         commuterLeftLegInst.instanceMatrix.needsUpdate = true;
         commuterRightLegInst.instanceMatrix.needsUpdate = true;
         commuterTorsoInst.instanceMatrix.needsUpdate = true;
         commuterHeadInst.instanceMatrix.needsUpdate = true;
         commuterBagInst.instanceMatrix.needsUpdate = true;
+      }
+      if (dynDirty) {
+        dynLeftLegInst.instanceMatrix.needsUpdate = true;
+        dynRightLegInst.instanceMatrix.needsUpdate = true;
+        dynTorsoInst.instanceMatrix.needsUpdate = true;
+        dynHeadInst.instanceMatrix.needsUpdate = true;
+        dynBagInst.instanceMatrix.needsUpdate = true;
       }
       return;
     }
@@ -1933,21 +2235,10 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
         }
       }
 
-      const carHalfW = ctx.carWidthM * 0.5;
       const findNearestDoorwayFor = (c: CommuterAgent): DoorwaySlot | null => {
         let best: DoorwaySlot | null = null;
         let bestDist = Infinity;
         for (const dw of doorways) {
-          if (Math.abs(c.basePos.y - dw.platY) > 2.2) continue;
-          const relX = c.basePos.x - dw.carCenter.x;
-          const relZ = c.basePos.z - dw.carCenter.z;
-          // Strictly filter to commuters on the abutting boarded platform (never across other tracks)
-          const sideDot = relX * dw.sideNormalX + relZ * dw.sideNormalZ;
-          if (sideDot < carHalfW - 0.35 || sideDot > carHalfW + c.platformWidth + 0.85) {
-            continue;
-          }
-          const tanDot = Math.abs(relX * dw.carTanX + relZ * dw.carTanZ);
-          if (tanDot > 14) continue;
           const d = Math.hypot(c.basePos.x - dw.thresholdPos.x, c.basePos.z - dw.thresholdPos.z);
           if (d < bestDist) {
             bestDist = d;
@@ -1957,48 +2248,84 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
         return best;
       };
 
+      const waveSpanSec = Math.max(2.5, (ctx.boardingRequiredSec || 12) - 4.0);
+      let activeBoardTotal = 0;
+      let activeAlightTotal = 0;
+      for (let i = 0; i < DYN_POOL_SIZE; i++) {
+        if (dynActiveFlags[i] !== 1) continue;
+        if (i < DYN_MAX_BOARD) activeBoardTotal++;
+        else activeAlightTotal++;
+      }
+      activeBoardTotal = Math.max(1, activeBoardTotal);
+      activeAlightTotal = Math.max(1, activeAlightTotal);
+
       let boardSlotIdx = 0;
       let alightSlotIdx = 0;
-      const waveSpanSec = Math.max(2.5, (ctx.boardingRequiredSec || 12) - 4.0);
-      const activeBoardCount = Math.max(
-        1,
-        activeList.filter((c) => !c.isAlightPool && activeAgentFlags[c.index] === 1).length
-      );
-      const activeAlightCount = Math.max(
-        1,
-        activeList.filter((c) => c.isAlightPool && activeAgentFlags[c.index] === 1).length
-      );
-      for (const c of activeList) {
-        if (activeAgentFlags[c.index] !== 1) continue;
-        const dw = findNearestDoorwayFor(c);
-        if (!dw) continue;
+      for (let i = 0; i < DYN_POOL_SIZE; i++) {
+        if (dynActiveFlags[i] !== 1) continue;
+        const c = dynAgents[i]!;
         if (c.isAlightPool) {
+          if (doorways.length === 0) continue;
           const slot = alightSlotIdx++;
-          c.thresholdPos.set(dw.thresholdPos.x, c.basePos.y, dw.thresholdPos.z);
-          c.insidePos.set(dw.insidePos.x, c.basePos.y, dw.insidePos.z);
-          const tanOffset = ((slot % 3) - 1) * 2.2;
-          c.targetPos
-            .copy(c.basePos)
-            .addScaledVector(c.platTan, tanOffset);
+          // Evenly pour alighting commuters out of EVERY doorway across all 10 cars!
+          const dw = doorways[slot % doorways.length]!;
+          const platY = c.basePos.y;
+          c.thresholdPos.set(dw.thresholdPos.x, platY, dw.thresholdPos.z);
+          c.insidePos.set(dw.insidePos.x, platY, dw.insidePos.z);
+
+          // Route departing commuters directly to the nearest platform staircase foot, then UP/DOWN the stairs to exit!
+          const stairs = platformStairs.get(c.platformId);
+          let nearestStair: { footPos: THREE.Vector3; exitPos: THREE.Vector3 } | null = null;
+          if (stairs && stairs.length > 0) {
+            let bestSd = Infinity;
+            for (const stItem of stairs) {
+              const sd = Math.hypot(
+                stItem.footPos.x - dw.thresholdPos.x,
+                stItem.footPos.z - dw.thresholdPos.z
+              );
+              if (sd < bestSd) {
+                bestSd = sd;
+                nearestStair = stItem;
+              }
+            }
+          }
+          if (nearestStair) {
+            const laneJitter = ((slot % 3) - 1) * 0.34;
+            c.targetPos
+              .copy(nearestStair.footPos)
+              .addScaledVector(c.platRight, laneJitter);
+            c.targetPos.y = platY;
+            c.stairExitPos
+              .copy(nearestStair.exitPos)
+              .addScaledVector(c.platRight, laneJitter);
+            c.hasStairExit = true;
+          } else {
+            const disperseLat = 1.4 + (slot % 4) * 0.45;
+            const disperseTan = ((slot % 5) - 2) * 2.4;
+            c.targetPos
+              .set(dw.thresholdPos.x, platY, dw.thresholdPos.z)
+              .addScaledVector(new THREE.Vector3(dw.sideNormalX, 0, dw.sideNormalZ), disperseLat)
+              .addScaledVector(c.platTan, disperseTan);
+            c.hasStairExit = false;
+          }
           c.pos.copy(c.insidePos);
           c.facingRad = Math.atan2(dw.sideNormalX, dw.sideNormalZ);
-          // Alighting wave streams off first across the opening 45% of the dwell window
-          c.delaySec = (slot / activeAlightCount) * (waveSpanSec * 0.45);
+          c.delaySec = (slot / activeAlightTotal) * (waveSpanSec * 0.55);
           c.role = 'ALIGHTING_STEP_OUT';
-        } else {
+        } else if (c.role === 'WAITING') {
+          const dw = findNearestDoorwayFor(c);
+          if (!dw) continue;
           const slot = boardSlotIdx++;
-          if (slot % 10 < 8 && c.role === 'WAITING') {
-            c.thresholdPos.set(dw.thresholdPos.x, c.basePos.y, dw.thresholdPos.z);
-            c.insidePos.set(dw.insidePos.x, c.basePos.y, dw.insidePos.z);
-            // Boarding wave streams on across the full dwell window after initial alighting clears
-            c.delaySec = 0.5 + (slot / activeBoardCount) * (waveSpanSec * 0.85);
-            c.role = 'BOARDING_TO_DOOR';
-          }
+          c.thresholdPos.set(dw.thresholdPos.x, c.basePos.y, dw.thresholdPos.z);
+          c.insidePos.set(dw.insidePos.x, c.basePos.y, dw.insidePos.z);
+          c.delaySec = 0.6 + (slot / activeBoardTotal) * (waveSpanSec * 0.85);
+          c.role = 'BOARDING_TO_DOOR';
         }
       }
     } else if (!doorsReady && lastDoorsReady) {
-      // Doors closing: any boarding commuter still on the platform steps back cleanly
-      for (const c of activeList) {
+      for (let i = 0; i < DYN_POOL_SIZE; i++) {
+        if (dynActiveFlags[i] !== 1) continue;
+        const c = dynAgents[i]!;
         if (c.role === 'BOARDING_TO_DOOR') {
           c.delaySec = 0;
           c.role = 'RETURNING_WAIT';
@@ -2008,7 +2335,9 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
     lastDoorsReady = doorsReady;
 
     const stepDt = Math.max(0, Math.min(0.1, dt));
-    for (const c of activeList) {
+    for (let i = 0; i < DYN_POOL_SIZE; i++) {
+      if (dynActiveFlags[i] !== 1) continue;
+      const c = dynAgents[i]!;
       if (c.role === 'INSIDE_TRAIN') {
         continue;
       }
@@ -2017,15 +2346,15 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
         const sway = Math.sin(elapsedSec * 1.1 + c.phaseOffset) * 0.025;
         _tmpVec.copy(anchor).addScaledVector(c.platTan, sway);
         c.pos.copy(_tmpVec);
-        writeAgentMatrices(c, elapsedSec);
-        dirty = true;
+        writeDynMatrices(c);
+        dynDirty = true;
         continue;
       }
 
       if (c.delaySec > 0) {
         c.delaySec = Math.max(0, c.delaySec - stepDt);
-        writeAgentMatrices(c, elapsedSec);
-        dirty = true;
+        writeDynMatrices(c);
+        dynDirty = true;
         continue;
       }
 
@@ -2043,7 +2372,16 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
         }
       } else if (c.role === 'DISPERSING') {
         if (stepToward(c, c.targetPos, stepDt)) {
-          c.role = 'WAITING';
+          if (c.hasStairExit) {
+            c.role = 'CLIMBING_STAIRS';
+          } else {
+            c.role = 'WAITING';
+          }
+        }
+      } else if (c.role === 'CLIMBING_STAIRS') {
+        if (stepToward3D(c, c.stairExitPos, stepDt)) {
+          // Exited cleanly up/down the stairs into the mezzanine!
+          c.role = 'INSIDE_TRAIN';
         }
       } else if (c.role === 'RETURNING_WAIT') {
         if (stepToward(c, c.basePos, stepDt)) {
@@ -2051,8 +2389,8 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
         }
       }
 
-      writeAgentMatrices(c, elapsedSec);
-      dirty = true;
+      writeDynMatrices(c);
+      dynDirty = true;
     }
 
     if (dirty) {
@@ -2061,6 +2399,13 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
       commuterTorsoInst.instanceMatrix.needsUpdate = true;
       commuterHeadInst.instanceMatrix.needsUpdate = true;
       commuterBagInst.instanceMatrix.needsUpdate = true;
+    }
+    if (dynDirty) {
+      dynLeftLegInst.instanceMatrix.needsUpdate = true;
+      dynRightLegInst.instanceMatrix.needsUpdate = true;
+      dynTorsoInst.instanceMatrix.needsUpdate = true;
+      dynHeadInst.instanceMatrix.needsUpdate = true;
+      dynBagInst.instanceMatrix.needsUpdate = true;
     }
   };
 

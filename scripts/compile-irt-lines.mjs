@@ -612,34 +612,64 @@ export async function appendIrt6And7Lines(ctx) {
     recomputeS
   );
 
+  // Real-life Rogers Junction vertical profile helper: stays flat across the Eastern Pkwy turnout
+  // before descending into Nostrand Ave (zero floor/ceiling clipping across EPKY tracks!).
+  const reprofileConnectorY = (pts, y0, y1, f0, f1) => {
+    const total = Math.max(1e-3, pts[pts.length - 1].s);
+    const out = pts.map((p) => {
+      const f = p.s / total;
+      let y;
+      if (f <= f0) y = y0;
+      else if (f >= f1) y = y1;
+      else {
+        const u = (f - f0) / Math.max(1e-4, f1 - f0);
+        const s3 = u * u * (3 - 2 * u);
+        y = y0 + (y1 - y0) * s3;
+      }
+      return { ...p, y: Number(y.toFixed(3)) };
+    });
+    return recomputeS(out);
+  };
+
   // Tangent-matched Hermite junction connectors from Eastern Pkwy Express (idxEpkySplit) into Nostrand Ave (5 Train)
-  // Smoothly descends from -5.5m to -8.8m (-3.3m drop over ~430m = 0.77% grade) so NB never clips under EPKY_LOC_SB!
   const epkySbEndPt = epkyExpSbPts[epkyExpSbPts.length - 1];
   const epkySbEndTan = vNorm(vSub(epkySbEndPt, epkyExpSbPts[epkyExpSbPts.length - 2]));
   const nostSbStartPt = nostSbPts[0];
   const nostSbStartTan = vNorm(vSub(nostSbPts[1], nostSbStartPt));
-  const jctNostSbPts = buildCubicHermite3D(
-    epkySbEndPt,
-    epkySbEndTan,
-    nostSbStartPt,
-    nostSbStartTan,
-    64,
-    0.55,
-    recomputeS
+  const jctNostSbPts = reprofileConnectorY(
+    buildCubicHermite3D(
+      epkySbEndPt,
+      epkySbEndTan,
+      nostSbStartPt,
+      nostSbStartTan,
+      64,
+      0.55,
+      recomputeS
+    ),
+    epkySbEndPt.y,
+    nostSbStartPt.y,
+    0.50,
+    1.0
   );
 
   const nostNbEndPt = nostNbPts[nostNbPts.length - 1];
   const nostNbEndTan = vNorm(vSub(nostNbEndPt, nostNbPts[nostNbPts.length - 2]));
   const epkyNbStartPt = epkyExpNbPts[0];
   const epkyNbStartTan = vNorm(vSub(epkyExpNbPts[1], epkyNbStartPt));
-  const jctNostNbPts = buildCubicHermite3D(
-    nostNbEndPt,
-    nostNbEndTan,
-    epkyNbStartPt,
-    epkyNbStartTan,
-    64,
-    0.55,
-    recomputeS
+  const jctNostNbPts = reprofileConnectorY(
+    buildCubicHermite3D(
+      nostNbEndPt,
+      nostNbEndTan,
+      epkyNbStartPt,
+      epkyNbStartTan,
+      64,
+      0.55,
+      recomputeS
+    ),
+    nostNbEndPt.y,
+    epkyNbStartPt.y,
+    0.0,
+    0.47
   );
 
   const irtMainEdges = [

@@ -288,20 +288,21 @@ export function tryOpenStationDoors(
     );
     const pax = demand.totalPax;
     progress.passengersMoved += pax;
-    progress.score += evalRes.points;
+    // Award stop-alignment points + 1 point per passenger carried!
+    progress.score += evalRes.points + pax;
 
     const entry: StopScoreEntry = {
       stationId: currentStop.stationId,
       stationName: currentStop.stationName,
       stopErrorM: evalRes.errorM,
-      stopPoints: evalRes.points,
+      stopPoints: evalRes.points + pax,
       zebraBonus: progress.zebraCheckedThisStop ? 25 : 0,
       scheduleDeltaSec: scheduleDelta,
       wrongDoorCount: 0,
       passengersServed: pax,
     };
     progress.stopHistory.push(entry);
-    progress.statusBanner = `${evalRes.label} (${evalRes.errorM >= 0 ? '+' : ''}${evalRes.errorM.toFixed(1)}m, +${evalRes.points} pts) — ${demand.alightingCount} off / ${demand.boardingCount} on (~${demand.dwellSec}s)`;
+    progress.statusBanner = `${evalRes.label} (${evalRes.errorM >= 0 ? '+' : ''}${evalRes.errorM.toFixed(1)}m, +${evalRes.points} stop / +${pax} pax pts) — ${demand.alightingCount} off / ${demand.boardingCount} on (~${demand.dwellSec}s)`;
     progress.bannerTone = 'good';
   }
 

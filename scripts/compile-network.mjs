@@ -1145,12 +1145,13 @@ async function buildCorridorNetwork(stationRows, gtfsDurations) {
 
   const makeStopBinding = (edgeId, platformCenterPts, targetXZ, platformLength = 183.5) => {
     const e = edgeById.get(edgeId);
-    // Find midpoint of platform along edge, then place 10-car stop marker at +91.75m (front of 183.5m platform)
+    // Find midpoint of platform along edge, then place 10-car stop marker at +0.498 * platformLength
+    // so a full 10-car B-Division consist (183.5m) sits 100% flush inside the platform with zero rear overhang!
     const midPlatform = platformCenterPts[Math.floor(platformCenterPts.length / 2)];
     const midS = projectOnEdge(edgeId, targetXZ ?? midPlatform);
-    const stopS = Math.min(e.length - 12, Math.max(190, midS + platformLength * 0.46));
+    const stopS = Math.min(e.length - 12, Math.max(190, midS + platformLength * 0.498));
     const headPose = sampleEdge(edgeId, stopS);
-    const midPose = sampleEdge(edgeId, Math.max(15, stopS - platformLength * 0.46));
+    const midPose = sampleEdge(edgeId, Math.max(15, stopS - platformLength * 0.498));
     const toPlat = vSub(midPlatform, midPose.pos);
     const dotRight = vDot(toPlat, midPose.right);
     const platformSide = dotRight >= 0 ? 'right' : 'left';

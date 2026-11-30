@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { ShiftSimulation } from '../sim/shiftManager.ts';
+import { computeStationDemand } from '../sim/stationOps.ts';
 import { sampleConsistCars, samplePath } from '../sim/trackMath.ts';
 import type { CorridorNetwork, TimeOfDay } from '../sim/types.ts';
 import {
@@ -342,17 +343,33 @@ export class WorldRenderer {
     // 3. Update animated station commuters (waiting, alighting, boarding)
     const activeStop = sim.currentScheduledStop;
     const nearStationId =
-      activeStop && Math.abs(activeStop.pathS - train.s) < 90
+      activeStop && Math.abs(activeStop.pathS - train.s) < 260
         ? activeStop.stationId
         : null;
+    const activeStationDef = nearStationId ? sim.stationById.get(nearStationId) : undefined;
+    const activeDemand = activeStationDef
+      ? computeStationDemand(
+          activeStationDef,
+          this.timeOfDay,
+          sim.progress.currentStopIndex,
+          Boolean(activeStop?.isTerminal)
+        )
+      : null;
     this.stationsWorld.update(dt, elapsedSec, {
       activeStationId: nearStationId,
+      activeStopEdgeId: activeStop?.edgeId ?? null,
       doorState: train.doorState,
       openSide: train.openSide,
       doorProgress: train.doorProgress,
       boardingProgress: sim.progress.boardingProgress,
       boardingRequiredSec: sim.progress.boardingRequiredSec,
       timeOfDay: this.timeOfDay,
+      targetBoardingCount: sim.progress.doorsOpenedThisStop
+        ? sim.progress.boardingCount
+        : (activeDemand?.boardingCount ?? 18),
+      targetAlightingCount: sim.progress.doorsOpenedThisStop
+        ? sim.progress.alightingCount
+        : (activeDemand?.alightingCount ?? 18),
       cars: sim.cars,
       carLengthM: sim.shift.carLengthM ?? 18.35,
       carWidthM: sim.shift.carWidthM ?? 2.98,

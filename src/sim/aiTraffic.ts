@@ -3,6 +3,7 @@ import type {
   CarTransform,
   CorridorNetwork,
   SignalDef,
+  TimeOfDay,
 } from './types.ts';
 import {
   buildTrackPath,
@@ -56,7 +57,8 @@ function computeForwardGapToSpan(
 export function createAiTrains(
   network: CorridorNetwork,
   edgeLookup: Map<string, CompiledEdge>,
-  playerInitialSpans: OccupiedSpan[] = []
+  playerInitialSpans: OccupiedSpan[] = [],
+  timeOfDay: TimeOfDay = 'day'
 ): AiTrainRuntime[] {
   const result: AiTrainRuntime[] = [];
   const stationById = new Map(network.stations.map((st) => [st.id, st]));
@@ -67,7 +69,36 @@ export function createAiTrains(
     else signalsByEdge.set(sig.edgeId, [sig]);
   }
 
+  // Scale AI traffic headways authentically by NYC service period:
+  // - AM / PM Rush: 100% full rush-hour service (2-4 min headways) + extra rush-hour peak trains on long corridors
+  // - Midday: ~65% service (6-8 min headways)
+  // - Late Night: ~30% service (15-20 min headways)
+  const isRush = timeOfDay === 'am_rush' || timeOfDay === 'pm_rush';
+  const keepRatio = isRush ? 1.0 : timeOfDay === 'day' ? 0.65 : 0.3;
+  const routeCounters = new Map<string, number>();
+
+  const selectedSpawns: AiSpawnDef[] = [];
   for (const spawn of network.aiSpawns) {
+    if (spawn.edgeIds.length === 0) continue;
+    const key = `${spawn.routeId}_${spawn.edgeIds[0]}`;
+    const idx = routeCounters.get(key) ?? 0;
+    routeCounters.set(key, idx + 1);
+
+    // Always keep at least 1 train per corridor; thin evenly for Midday / Late Night
+    if (idx === 0 || (idx * keepRatio) - Math.floor(idx * keepRatio) < keepRatio) {
+      selectedSpawns.push(spawn);
+    }
+    // During AM/PM Rush, inject an extra mid-gap rush-hour train on every 2nd spawn for packed 2-3 min headways!
+    if (isRush && idx % 2 === 0 && spawn.loop) {
+      selectedSpawns.push({
+        ...spawn,
+        id: `${spawn.id}_RUSH`,
+        initialS: spawn.initialS + 1450,
+      });
+    }
+  }
+
+  for (const spawn of selectedSpawns) {
     if (spawn.edgeIds.length === 0) continue;
     const path = buildTrackPath(spawn.edgeIds, edgeLookup);
     const carLen = aiCarLengthM(spawn.routeId);
@@ -105,6 +136,9 @@ export function createAiTrains(
 
     const minStartS = trainLen + 20;
     const maxStartS = Math.max(minStartS, path.totalLength - 40);
+    if (spawn.id.endsWith('_RUSH') && spawn.initialS > maxStartS - 400) {
+      continue;
+    }
     let initialS = Math.max(minStartS, Math.min(maxStartS, spawn.initialS));
 
     // If this AI spawn overlaps or sits immediately behind the player's starting station berth,

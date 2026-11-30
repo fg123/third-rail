@@ -200,7 +200,7 @@ export class ShiftSimulation {
       );
       initialPlayerSpans.push(...reserveSpans);
     }
-    this.aiTrains = createAiTrains(network, this.edgeLookup, initialPlayerSpans);
+    this.aiTrains = createAiTrains(network, this.edgeLookup, initialPlayerSpans, this.timeOfDay);
 
     this.progress = {
       elapsedSec: 0,
