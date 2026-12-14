@@ -201,18 +201,22 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
   const stop10Mat = new THREE.MeshBasicMaterial({ map: getStopMarkerTexture('10'), side: THREE.DoubleSide });
   const stop11Mat = new THREE.MeshBasicMaterial({ map: getStopMarkerTexture('11'), side: THREE.DoubleSide });
   const zebraMat = new THREE.MeshBasicMaterial({ map: getZebraBoardTexture(), side: THREE.DoubleSide });
-  const posterMat = new THREE.MeshBasicMaterial({ map: getStationPosterTexture(), side: THREE.DoubleSide });
+  const posterMat = new THREE.MeshBasicMaterial({
+    map: getStationPosterTexture(),
+    color: 0xcbd2dc,
+    side: THREE.DoubleSide,
+  });
   const adaMat = new THREE.MeshStandardMaterial({
     map: getAdaStripTexture(1, 14),
     emissive: new THREE.Color(0x3a2e05),
-    emissiveIntensity: 0.22,
-    roughness: 0.82,
+    emissiveIntensity: 0.12,
+    roughness: 0.86,
   });
   const platDeckMat = new THREE.MeshStandardMaterial({
     map: getPlatformDeckTexture(1, 2),
     emissive: new THREE.Color(0x1f2329),
-    emissiveIntensity: 0.24,
-    roughness: 0.85,
+    emissiveIntensity: 0.1,
+    roughness: 0.9,
   });
   const platSideMat = new THREE.MeshStandardMaterial({ map: getPlatformSkirtTexture(1, 2), roughness: 0.94 });
   const colSharedMat = new THREE.MeshStandardMaterial({
@@ -222,7 +226,7 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
     roughness: 0.55,
   });
   const benchMat = new THREE.MeshStandardMaterial({ color: 0x4b5563, metalness: 0.3, roughness: 0.6 });
-  const lightBarMat = new THREE.MeshBasicMaterial({ color: 0xfefce8 });
+  const lightBarMat = new THREE.MeshBasicMaterial({ color: 0xf0e7d0 });
   const railMat = new THREE.MeshStandardMaterial({
     map: getRivetedSteelTexture(2, 1),
     color: 0x64748b,
@@ -417,14 +421,15 @@ export function buildStations(network: CorridorNetwork): BuiltStations {
         emissiveMap: wallTileTex,
         emissive:
           st.style === 'herald_gold' ? new THREE.Color(0x705818) : new THREE.Color(0x4a4f57),
-        emissiveIntensity: st.style === 'herald_gold' ? 0.36 : 0.28,
-        roughness: 0.72,
+        emissiveIntensity: st.style === 'herald_gold' ? 0.16 : 0.12,
+        roughness: 0.78,
       });
       wallBatch = { mat: wallMat, transforms: [] };
       wallBatches.set(wallKey, wallBatch);
     }
     const signMat = new THREE.MeshBasicMaterial({
       map: getStationSignTexture(st.name, st.routes),
+      color: 0xd8dee6,
     });
 
     const stWallTransforms = wallBatch.transforms;

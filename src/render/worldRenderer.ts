@@ -88,7 +88,7 @@ export class WorldRenderer {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.0));
     this.renderer.setSize(window.innerWidth, window.innerHeight, false);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.toneMappingExposure = 0.95;
 
     this.scene = new THREE.Scene();
     this.fog = new THREE.FogExp2(0x06080c, 0.008);
@@ -111,7 +111,7 @@ export class WorldRenderer {
     this.scene.add(this.sunLight);
 
     for (let i = 0; i < 4; i++) {
-      const pt = new THREE.PointLight(0xf8f0dc, 18, 92, 1.15);
+      const pt = new THREE.PointLight(0xf5ebd6, 14, 72, 1.65);
       this.scene.add(pt);
       this.leapLights.push(pt);
     }
@@ -442,10 +442,17 @@ export class WorldRenderer {
       const sampleS =
         this.cameraMode === 'rear_peek'
           ? Math.max(5, train.s - i * 44 - 8)
-          : Math.min(sim.playerPath.totalLength - 5, train.s + i * 36 + 6);
+          : Math.min(sim.playerPath.totalLength - 5, train.s + i * 42 + 8);
       const lp = samplePath(sim.playerPath, sampleS);
-      pt.position.set(lp.x, lp.y + 3.9, lp.z);
-      pt.intensity = undergroundFactor * stationLightFactor * 52;
+      pt.position.set(lp.x, lp.y + 3.85, lp.z);
+      pt.intensity = undergroundFactor * stationLightFactor * 22;
+    }
+
+    // Soften train headlights inside brightly lit underground stations so platforms & commuters don't blow out
+    if (stationLightFactor > 0.01 && train.headlightsOn) {
+      const stDim = 1 - stationLightFactor * 0.55;
+      this.cab.headlightLeft.intensity *= stDim;
+      this.cab.headlightRight.intensity *= stDim;
     }
 
     // 7. Dynamic Tunnel-to-Daylight Atmosphere & Lighting (cull entire outdoor bridge/skyline group when underground!)
@@ -468,7 +475,7 @@ export class WorldRenderer {
     (this.scene.background as THREE.Color).copy(blendedBg);
     this.fog.color.copy(blendedBg);
     this.fog.density =
-      (0.0085 - stationLightFactor * 0.0038) * (1 - exp) + 0.00028 * exp;
+      (0.0085 - stationLightFactor * 0.0036) * (1 - exp) + 0.00028 * exp;
 
     const skyMult =
       this.timeOfDay === 'am_rush'
@@ -478,8 +485,12 @@ export class WorldRenderer {
           : this.timeOfDay === 'pm_rush'
             ? 0.72
             : 0.25;
-    this.hemiLight.intensity = 0.055 + stationLightFactor * 0.88 + exp * 0.82 * skyMult;
-    this.sunLight.intensity = exp * 2.1 * skyMult;
+    // Blend hemisphere color from warm underground fluorescent ambient to daylight sky so stations never look cold/washed-out
+    const subwayHemiSky = new THREE.Color(0xe6dfd0);
+    const openHemiSky = new THREE.Color(0xbbe1fa);
+    this.hemiLight.color.copy(subwayHemiSky).lerp(openHemiSky, exp);
+    this.hemiLight.intensity = 0.055 + stationLightFactor * 0.46 + exp * 0.78 * skyMult;
+    this.sunLight.intensity = exp * 1.95 * skyMult;
 
     // 8. Position Camera cleanly in local track coordinates + 3-regime stochastic suspension shake
     const tan = new THREE.Vector3(pose.tangent.x, pose.tangent.y, pose.tangent.z);
